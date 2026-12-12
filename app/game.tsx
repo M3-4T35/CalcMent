@@ -1,340 +1,354 @@
-import React, { useState, useCallback } from 'react';
-import { View, Text, TextInput, Button, StyleSheet, KeyboardAvoidingView, Platform } from 'react-native';
-// Mock AsyncStorage pour le stockage local des high scores
-const AsyncStorage = {
-    getItem: async (key: string) => {
-        try {
-            const data = localStorage?.getItem(key);
-            return data || null;
-        } catch {
-            return null;
-        }
-    },
-    setItem: async (key: string, value: string) => {
-        try {
-            localStorage?.setItem(key, value);
-        } catch {
-            console.error('Storage unavailable');
-        }
-    }
-};
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  View,
+  Text,
+  TextInput,
+  Pressable,
+  StyleSheet,
+  KeyboardAvoidingView,
+  Platform,
+  ScrollView,
+  useWindowDimensions,
+} from 'react-native';
+import { useLocalSearchParams, useRouter } from 'expo-router';
+import Paper from '../src/components/Paper';
+import {
+  OPERATIONS,
+  Operation,
+  Problem,
+  generateProblem,
+  isOperation,
+  loadRecord,
+  saveRecord,
+  symbolFor,
+} from '../src/game';
+import { colors, fonts, DESKTOP_BREAKPOINT, LINE_HEIGHT, webNoOutline } from '../src/theme';
 
-// Définition des types d'opérations et de difficulté (roadmap)
-type Operation = 'addition' | 'soustraction' | 'multiplication';
+type Feedback = 'none' | 'correct' | 'incorrect';
 
-interface GameState {
-    operation: Operation;
-    num1: number;
-    num2: number;
-    correctAnswer: number;
-}
+const NEXT_PROBLEM_DELAY = 600;
 
-// Clé de stockage pour AsyncStorage
-const HIGH_SCORE_KEY = '@CalcMent:HighScore';
-
-/**
- * Génère deux nombres aléatoires et effectue l'opération spécifiée.
- * @param op L'opération à effectuer.
- * @returns Un objet contenant les nombres générés, l'opérateur texte, et la réponse correcte.
- */
-const generateProblem = (op: Operation): GameState => {
-    let num1: number;
-    let num2: number;
-    let correctAnswer: number;
-
-    // Logique de génération dépendante de l'opération pour garantir des résultats cohérents
-    switch (op) {
-        case 'addition':
-            num1 = Math.floor(Math.random() * 51);
-            num2 = Math.floor(Math.random() * 51);
-            correctAnswer = num1 + num2;
-            break;
-        case 'soustraction':
-             // Garantit un résultat positif (ex: entre 16 et 50)
-            const maxVal = Math.max(Math.floor(Math.random() * 31) + 16, Math.floor(Math.random() * 31) + 16);
-            num1 = Math.min(maxVal, Math.floor(Math.random() * 31) + 16);
-            num2 = maxVal;
-             // Assure que le grand nombre est toujours num2 pour l'affichage (A - B ou B - A)
-            correctAnswer = num2 - num1; 
-            break;
-        case 'multiplication':
-            num1 = Math.floor(Math.random() * 10) + 2;
-            num2 = Math.floor(Math.random() * 10) + 2;
-            correctAnswer = num1 * num2;
-            break;
-        default:
-            return generateProblem('addition');
-    }
-
-    // Ajustement de l'affichage des nombres pour la soustraction, où le plus grand est toujours affiché en premier.
-    const displayNum1 = (op === 'soustraction') ? num2 : num1;
-    const displayNum2 = (op === 'soustraction') ? num1 : num2;
-
-    return {
-        operation: op,
-        num1: displayNum1,
-        num2: displayNum2,
-        correctAnswer: correctAnswer
-    };
-};
-
-
-// Composant de l'écran de jeu mis à jour pour la modularité et les high scores
+// Écran de jeu
 export default function GameScreen() {
-    const [gameState, setGameState] = useState<GameState>(generateProblem('addition'));
-    const [answerText, setAnswerText] = useState<string>('');
-    const [score, setScore] = useState<number>(0);
-    const [feedback, setFeedback] = useState<'none' | 'correct' | 'incorrect'>('none');
-    const [highScore, setHighScore] = useState<number>(0); // État pour stocker le high score
+  const params = useLocalSearchParams<{ op?: string }>();
+  const router = useRouter();
+  const initialOp: Operation = isOperation(params.op) ? params.op : 'addition';
 
-    // Chargement des scores au démarrage du composant
-    React.useEffect(() => {
-        loadHighScore().finally(() => console.log('High Score chargé.'));
-    }, []);
+  const { width } = useWindowDimensions();
+  const isWide = width >= DESKTOP_BREAKPOINT;
 
-    // Fonction pour charger le high score de AsyncStorage
-    const loadHighScore = async () => {
-        try {
-            const storedScore = await AsyncStorage.getItem(HIGH_SCORE_KEY);
-            if (storedScore !== null) {
-                setHighScore(parseInt(storedScore, 10));
-            }
-        } catch (e) {
-            console.error("Erreur lors du chargement des high scores:", e);
-        }
+  const [problem, setProblem] = useState<Problem>(() => generateProblem(initialOp));
+  const [answer, setAnswer] = useState('');
+  const [score, setScore] = useState(0);
+  const [record, setRecord] = useState(0);
+  const [newRecord, setNewRecord] = useState(false);
+  const [feedback, setFeedback] = useState<Feedback>('none');
+
+  const inputRef = useRef<TextInput>(null);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const operation = problem.operation;
+
+  // Charge le record de l'opération courante
+  useEffect(() => {
+    let active = true;
+    loadRecord(operation).then((value) => active && setRecord(value));
+    return () => {
+      active = false;
     };
+  }, [operation]);
 
-    // Fonction pour sauvegarder le score si c'est un nouveau record
-    const saveHighScore = async () => {
-        if (score > highScore) {
-            try {
-                await AsyncStorage.setItem(HIGH_SCORE_KEY, String(score));
-                alert(`🎉 Nouveau Record ! Votre Score : ${score} !`);
-            } catch (e) {
-                console.error("Erreur lors de la sauvegarde du high score:", e);
-            }
-        }
-    };
+  // Nettoie le minuteur si on quitte l'écran
+  useEffect(() => () => {
+    if (timer.current) clearTimeout(timer.current);
+  }, []);
 
-    // Utilisation de useCallback pour optimiser les fonctions qui génèrent un nouveau problème
-    const generateNewProblem = useCallback((op: Operation) => {
-        setGameState(generateProblem(op));
-        setAnswerText('');
-        setFeedback('none');
-    }, []);
+  const nextProblem = useCallback((op: Operation) => {
+    setProblem(generateProblem(op));
+    setAnswer('');
+    setFeedback('none');
+    inputRef.current?.focus();
+  }, []);
 
-    // Fonction principale de vérification de la réponse
-    const checkAnswer = async () => {
-        if (answerText === '') return;
+  const changeOperation = (op: Operation) => {
+    if (op === operation) return;
+    if (timer.current) clearTimeout(timer.current);
+    setScore(0);
+    setNewRecord(false);
+    router.setParams({ op });
+    nextProblem(op);
+  };
 
-        const userAnswer = parseInt(answerText, 10);
-        const correctAnswer = gameState.correctAnswer;
+  const checkAnswer = () => {
+    if (answer.trim() === '' || feedback === 'correct') return;
 
-        if (!isNaN(userAnswer) && userAnswer === correctAnswer) {
-            // Réponse correcte
-            setScore(s => s + 1);
-            setFeedback('correct');
-            
-            // On attend un court instant pour montrer le feedback avant de générer le nouveau problème
-            setTimeout(() => {
-                generateNewProblem(gameState.operation);
-            }, 500);
+    if (parseInt(answer, 10) === problem.correctAnswer) {
+      const nextScore = score + 1;
+      setScore(nextScore);
+      setFeedback('correct');
+      // Le record est sauvegardé automatiquement dès qu'il est battu
+      if (nextScore > record) {
+        setRecord(nextScore);
+        setNewRecord(true);
+        saveRecord(operation, nextScore);
+      }
+      timer.current = setTimeout(() => nextProblem(operation), NEXT_PROBLEM_DELAY);
+    } else {
+      setFeedback('incorrect');
+      inputRef.current?.focus();
+    }
+  };
 
-        } else {
-            // Réponse incorrecte
-            setFeedback('incorrect');
-        }
-    };
+  const onChangeAnswer = (text: string) => {
+    // Chiffres uniquement (le clavier physique sur ordinateur accepte tout)
+    setAnswer(text.replace(/[^0-9]/g, '').slice(0, 4));
+    if (feedback === 'incorrect') setFeedback('none');
+  };
 
-    // Gestion du changement d'opération/difficulté (Amélioration Future)
-    const handleOperationChange = (operation: Operation) => {
-        generateNewProblem(operation);
-    };
+  const canSubmit = answer !== '' && feedback !== 'correct';
 
+  const modeSelector = (
+    <View style={styles.segmented} accessibilityRole="radiogroup" accessibilityLabel="Opération">
+      {OPERATIONS.map(({ op, symbol, label }) => {
+        const selected = op === operation;
+        return (
+          <Pressable
+            key={op}
+            onPress={() => changeOperation(op)}
+            accessibilityRole="radio"
+            accessibilityState={{ checked: selected }}
+            accessibilityLabel={label}
+            style={({ pressed }) => [
+              styles.segment,
+              selected && styles.segmentSelected,
+              pressed && !selected && styles.segmentPressed,
+            ]}
+          >
+            <Text style={[styles.segmentSymbol, selected && styles.segmentTextSelected]}>{symbol}</Text>
+            <Text style={[styles.segmentLabel, selected && styles.segmentTextSelected]} numberOfLines={1}>
+              {label}
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
 
-    // Déterminer le texte de l'opération affiché
-    const getOperatorSymbol = () => {
-        switch (gameState.operation) {
-            case 'addition': return '+';
-            case 'soustraction': return '-';
-            case 'multiplication': return '*';
-        }
-    };
+  const scoreboard = (
+    <View style={[styles.scoreboard, isWide && styles.scoreboardWide]}>
+      <View style={styles.stat}>
+        <Text style={styles.statValue}>{score}</Text>
+        <Text style={styles.statLabel}>Score</Text>
+      </View>
+      <View style={styles.stat}>
+        <Text style={[styles.statValue, newRecord && styles.statHighlight]}>{record}</Text>
+        <Text style={styles.statLabel}>{newRecord ? 'Nouveau record !' : 'Record'}</Text>
+      </View>
+    </View>
+  );
 
-    // Déterminer le style du feedback pour l'UX
-    const getFeedbackStyle = () => {
-        if (feedback === 'correct') return styles.success;
-        if (feedback === 'incorrect') return styles.error;
-        return null;
-    };
+  return (
+    <KeyboardAvoidingView style={styles.flex} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
+      <ScrollView contentContainerStyle={[styles.scroll, isWide && styles.scrollWide]} keyboardShouldPersistTaps="handled">
+        <View style={[styles.wrapper, isWide && styles.wrapperWide]}>
+          <View style={isWide ? styles.mainWide : styles.main}>
+            {!isWide && modeSelector}
 
+            <Paper style={styles.sheet}>
+              <Text
+                style={[styles.equation, isWide && styles.equationWide]}
+                accessibilityRole="header"
+                accessibilityLabel={`${problem.num1} ${OPERATIONS.find((o) => o.op === operation)!.label} ${problem.num2}`}
+              >
+                {problem.num1} {symbolFor(operation)} {problem.num2} =
+              </Text>
 
-    // Rendu de l'interface
-    return (
-        <KeyboardAvoidingView 
-            style={styles.keyboardContainer} 
-            behavior={Platform.OS === "ios" ? "padding" : undefined}
-        >
-            <View style={styles.container}>
-                {/* Version plus concise du sélecteur d'opération */}
-                <View style={styles.opSelector}>
-                    <Text style={styles.subTitle}>Mode: </Text>
-                    <Button 
-                        title="+" onPress={() => handleOperationChange('addition')} 
-                        disabled={gameState.operation === 'addition'} 
-                    />
-                    <Button
-                        title="-" onPress={() => handleOperationChange('soustraction')} 
-                        disabled={gameState.operation === 'soustraction'} 
-                    />
-                    <Button 
-                        title="*" onPress={() => handleOperationChange('multiplication')} 
-                        disabled={gameState.operation === 'multiplication'} 
-                    />
-                </View>
+              <TextInput
+                ref={inputRef}
+                style={[
+                  styles.input,
+                  webNoOutline,
+                  isWide && styles.inputWide,
+                  feedback === 'correct' && styles.inputCorrect,
+                  feedback === 'incorrect' && styles.inputWrong,
+                ]}
+                value={answer}
+                onChangeText={onChangeAnswer}
+                onSubmitEditing={checkAnswer}
+                keyboardType="number-pad"
+                inputMode="numeric"
+                returnKeyType="done"
+                blurOnSubmit={false}
+                autoFocus
+                maxLength={4}
+                placeholder="?"
+                placeholderTextColor={colors.rule}
+                accessibilityLabel="Ta réponse"
+              />
 
+              <Text
+                style={[
+                  styles.feedback,
+                  feedback === 'correct' && { color: colors.correct },
+                  feedback === 'incorrect' && { color: colors.wrong },
+                ]}
+                accessibilityLiveRegion="polite"
+              >
+                {feedback === 'correct' && 'Juste !'}
+                {feedback === 'incorrect' && 'Pas tout à fait. Réessaie.'}
+                {feedback === 'none' && ' '}
+              </Text>
 
-                {/* Titre du problème */}
-                <Text style={styles.title}>
-                    {gameState.num1} {getOperatorSymbol()} {gameState.num2} ?
-                </Text>
-                
-                {/* Feedback visuel temporel */}
-                {feedback === 'correct' && <Text style={styles.successMessage}>✅ Correct !</Text>}
-                {feedback === 'incorrect' && <Text style={styles.errorMessage}>❌ Incorrect. Essaie encore.</Text>}
+              <Pressable
+                onPress={checkAnswer}
+                disabled={!canSubmit}
+                accessibilityRole="button"
+                style={({ pressed }) => [
+                  styles.submit,
+                  !canSubmit && styles.submitDisabled,
+                  pressed && styles.submitPressed,
+                ]}
+              >
+                <Text style={styles.submitText}>Valider</Text>
+              </Pressable>
+              {isWide && <Text style={styles.kbdHint}>ou appuie sur Entrée</Text>}
+            </Paper>
 
-                <TextInput
-                    style={[styles.input, getFeedbackStyle()]}
-                    keyboardType="numeric"
-                    value={answerText}
-                    onChangeText={setAnswerText}
-                    placeholder="Votre réponse"
-                />
-                
-                {/* Bouton Valider */}
-                <View style={styles.buttonWrapper}>
-                     <Button 
-                        title="Valider" 
-                        onPress={checkAnswer} 
-                        disabled={!answerText} // Désactiver si pas de texte saisi
-                    />
-                </View>
+            {!isWide && scoreboard}
+          </View>
 
-                {/* Affichage du Score et High Score */}
-                <Text style={styles.score}>Score: {score}</Text>
-                <View style={styles.highScoreContainer}>
-                    <Text style={styles.highScoreLabel}>High Score : </Text>
-                    <Text style={styles.highScoreValue}>{highScore}</Text>
-                </View>
-
-                 {/* Bouton pour sauvegarder le high score */}
-                <View style={styles.saveButtonContainer}>
-                    <Button 
-                        title="Sauvegarder Score" 
-                        onPress={saveHighScore} 
-                        disabled={score <= highScore && feedback !== 'correct'}
-                    />
-                 </View>
+          {isWide && (
+            <View style={styles.side}>
+              <Text style={styles.sideTitle}>Opération</Text>
+              {modeSelector}
+              {scoreboard}
+              <Text style={styles.sideNote}>
+                Changer d'opération remet le score à zéro. Chaque opération a son propre record.
+              </Text>
             </View>
-        </KeyboardAvoidingView>
-    );
+          )}
+        </View>
+      </ScrollView>
+    </KeyboardAvoidingView>
+  );
 }
 
-// Styles CSS mis à jour pour supporter la modularité et le feedback visuel
 const styles = StyleSheet.create({
-    keyboardContainer: {
-        flex: 1,
-        backgroundColor: '#f0f2f5', // Fond plus clair
-    },
-    container: {
-        flex: 1,
-        justifyContent: 'center',
-        alignItems: 'center',
-        padding: 20,
-    },
-    opSelector: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        marginBottom: 30,
-        width: '90%',
-        justifyContent: 'space-between',
-        paddingHorizontal: 10,
-        borderBottomWidth: 1,
-        borderBottomColor: '#ccc',
-    },
-    subTitle: {
-        fontSize: 16,
-        fontWeight: '500',
-        marginRight: 10,
-    },
-    title: {
-        fontSize: 32,
-        fontWeight: 'bold',
-        marginBottom: 30,
-        minHeight: 40, // Pour éviter que le layout ne saute lors du changement de problème
-    },
-    input: {
-        height: 50,
-        borderColor: '#ddd',
-        borderWidth: 1,
-        borderRadius: 8,
-        padding: 10,
-        marginBottom: 20,
-        paddingHorizontal: 15,
-        textAlign: 'center',
-        fontSize: 20,
-        backgroundColor: 'white',
-    },
-    buttonWrapper: {
-        width: '80%',
-        marginBottom: 20,
-    },
-    score: {
-        marginTop: 10,
-        fontSize: 24,
-        fontWeight: 'bold',
-        color: '#333',
-    },
-    // --- High Score Section ---
-    highScoreContainer: {
-        flexDirection: 'row',
-        alignItems: 'center',
-        marginBottom: 20,
-        fontSize: 18,
-    },
-    highScoreLabel: {
-        color: '#777',
-        marginRight: 10,
-    },
-    highScoreValue: {
-        fontWeight: 'bold',
-        color: '#FF9500', // Couleur or
-        fontSize: 24,
-    },
-    saveButtonContainer: {
-        marginTop: 30,
-        width: '80%',
-    },
-    // Styles de Feedback visuel
-    success: {
-        borderColor: '#4CAF50', // Vert
-        borderWidth: 2,
-    },
-    error: {
-        borderColor: '#F44336', // Rouge
-        borderWidth: 2,
-    },
-    // Messages de feedback affichés au-dessus du champ de texte
-    successMessage: {
-        color: '#4CAF50',
-        fontSize: 18,
-        fontWeight: 'bold',
-        marginBottom: 10,
-    },
-    errorMessage: {
-        color: '#F44336',
-        fontSize: 18,
-        fontWeight: 'bold',
-        marginBottom: 10,
-    }
+  flex: { flex: 1, backgroundColor: colors.desk },
+  scroll: { flexGrow: 1, padding: 16 },
+  scrollWide: { justifyContent: 'center' },
+  wrapper: { width: '100%', maxWidth: 520, alignSelf: 'center', gap: 16 },
+  wrapperWide: { maxWidth: 980, flexDirection: 'row', alignItems: 'flex-start', gap: 40, padding: 24 },
+  main: { gap: 16 },
+  mainWide: { flex: 1.6 },
+  side: { flex: 1, gap: 16, paddingTop: 8 },
+  sideTitle: { fontFamily: fonts.ui, fontSize: 15, fontWeight: '700', color: colors.graphite },
+  sideNote: { fontFamily: fonts.ui, fontSize: 14, lineHeight: 21, color: colors.muted },
+
+  // Sélecteur d'opération
+  segmented: {
+    flexDirection: 'row',
+    backgroundColor: '#DCE3EE',
+    borderRadius: 12,
+    padding: 4,
+    gap: 4,
+  },
+  segment: {
+    flex: 1,
+    alignItems: 'center',
+    paddingVertical: 8,
+    paddingHorizontal: 4,
+    borderRadius: 9,
+  },
+  segmentSelected: {
+    backgroundColor: colors.paper,
+    shadowColor: '#1F3A93',
+    shadowOpacity: 0.12,
+    shadowRadius: 4,
+    shadowOffset: { width: 0, height: 1 },
+    elevation: 2,
+  },
+  segmentPressed: { backgroundColor: 'rgba(255,255,255,0.5)' },
+  segmentSymbol: { fontFamily: fonts.numbers, fontSize: 22, color: colors.muted, lineHeight: 26 },
+  segmentLabel: { fontFamily: fonts.ui, fontSize: 12, color: colors.muted, marginTop: 2 },
+  segmentTextSelected: { color: colors.ink, fontWeight: '700' },
+
+  // Feuille et équation
+  sheet: { alignItems: 'flex-start' },
+  equation: {
+    fontFamily: fonts.numbers,
+    fontSize: 48,
+    lineHeight: LINE_HEIGHT * 2,
+    color: colors.ink,
+    fontVariant: ['tabular-nums', 'lining-nums'],
+    letterSpacing: -0.5,
+  },
+  equationWide: { fontSize: 80, lineHeight: LINE_HEIGHT * 3 },
+  input: {
+    fontFamily: fonts.numbers,
+    fontSize: 44,
+    height: LINE_HEIGHT * 2,
+    width: '100%',
+    maxWidth: 200,
+    borderWidth: 0,
+    color: colors.ink,
+    fontVariant: ['tabular-nums', 'lining-nums'],
+    borderBottomWidth: 3,
+    borderBottomColor: colors.ink,
+    paddingHorizontal: 8,
+    textAlign: 'left',
+  },
+  inputWide: { fontSize: 64, height: LINE_HEIGHT * 3, maxWidth: 280 },
+  inputCorrect: { borderBottomColor: colors.correct, color: colors.correct },
+  inputWrong: { borderBottomColor: colors.wrong, color: colors.wrong },
+  feedback: {
+    fontFamily: fonts.ui,
+    fontSize: 17,
+    fontWeight: '700',
+    lineHeight: LINE_HEIGHT,
+    marginTop: 4,
+    color: colors.muted,
+  },
+  submit: {
+    marginTop: LINE_HEIGHT / 2,
+    backgroundColor: colors.ink,
+    borderRadius: 10,
+    paddingVertical: 14,
+    paddingHorizontal: 32,
+    alignSelf: 'stretch',
+    alignItems: 'center',
+  },
+  submitDisabled: { opacity: 0.35 },
+  submitPressed: { opacity: 0.85, transform: [{ scale: 0.98 }] },
+  submitText: { fontFamily: fonts.ui, fontSize: 18, fontWeight: '700', color: '#fff' },
+  kbdHint: {
+    fontFamily: fonts.ui,
+    fontSize: 13,
+    color: colors.muted,
+    marginTop: 8,
+    alignSelf: 'center',
+  },
+
+  // Score
+  scoreboard: { flexDirection: 'row', gap: 12 },
+  scoreboardWide: { flexDirection: 'column' },
+  stat: {
+    flex: 1,
+    backgroundColor: colors.paper,
+    borderRadius: 10,
+    paddingVertical: 14,
+    paddingHorizontal: 18,
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 10,
+  },
+  statValue: {
+    fontFamily: fonts.numbers,
+    fontSize: 32,
+    fontWeight: '700',
+    color: colors.ink,
+    fontVariant: ['tabular-nums', 'lining-nums'],
+  },
+  statHighlight: { backgroundColor: colors.highlight, paddingHorizontal: 6, borderRadius: 3 },
+  statLabel: { fontFamily: fonts.ui, fontSize: 15, color: colors.muted },
 });
